@@ -1,4 +1,6 @@
-﻿using System.Globalization;
+﻿using System;
+using System.Globalization;
+using System.IO;
 
 namespace NeuralNetwork.Model
 {
@@ -8,13 +10,12 @@ namespace NeuralNetwork.Model
     /// </summary>
     public sealed class ModelCheckpoint
     {
-        private readonly NeuralNet MODEL;
         private readonly string BEST_MODEL_PATH;
-        private readonly string TEMP_MODEL_PATH;
         private readonly string INFO_PATH;
-
-        public double BestLoss { get; private set; } = double.PositiveInfinity;
+        private readonly NeuralNet MODEL;
+        private readonly string TEMP_MODEL_PATH;
         public int BestEpoch { get; private set; } = -1;
+        public double BestLoss { get; private set; } = double.PositiveInfinity;
         public int SaveCount { get; private set; }
 
         public ModelCheckpoint(NeuralNet model, string modelName)

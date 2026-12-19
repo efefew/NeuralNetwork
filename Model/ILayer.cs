@@ -1,4 +1,7 @@
-﻿namespace NeuralNetwork.Model
+﻿using System;
+using System.IO;
+
+namespace NeuralNetwork.Model
 {
     public enum LayerType
     {
@@ -11,24 +14,9 @@
 
     public interface ILayer
     {
-        LayerType Type { get; }
         int InputSize { get; }
         int OutputSize { get; }
-
-        double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null);
-
-        void ForwardWithCache(
-            double[] inputs,
-            double[] preActivations,
-            double[] outputs,
-            bool isTraining = true,
-            Random? random = null);
-
-        double[] BackwardAndAccumulate(
-            double[] lastInputs,
-            double[] lastPreActivations,
-            double[] outputGradients,
-            object? syncLock = null);
+        LayerType Type { get; }
 
         void ApplyGradients(
             double learningRate,
@@ -39,6 +27,21 @@
             double beta2 = 0.999,
             double epsilon = 1e-8,
             double weightDecay = 0.0);
+
+        double[] BackwardAndAccumulate(
+            double[] lastInputs,
+            double[] lastPreActivations,
+            double[] outputGradients,
+            object? syncLock = null);
+
+        double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null);
+
+        void ForwardWithCache(
+            double[] inputs,
+            double[] preActivations,
+            double[] outputs,
+            bool isTraining = true,
+            Random? random = null);
 
         void ResetOptimizerState();
 

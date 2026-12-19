@@ -1,28 +1,29 @@
-﻿namespace NeuralNetwork.Model
+﻿using System;
+using System.IO;
+
+namespace NeuralNetwork.Model
 {
     /// <summary>
     /// Слой пакетной нормализации (Batch Normalization 1D) с обучаемыми параметрами масштаба (Gamma) и сдвига (Beta).
     /// </summary>
     public sealed class BatchNormLayer : ILayer
     {
-        public LayerType Type => LayerType.BatchNorm;
-        public int InputSize { get; }
-        public int OutputSize => InputSize;
-        public double Momentum { get; }
-        public double Epsilon { get; }
-
-        public double[] Gamma { get; }
+        private readonly double[] BETA_GRAD;
+        private readonly double[] GAMMA_GRAD;
+        private readonly object LOCK = new();
+        private readonly double[] M_BETA;
+        private readonly double[] M_GAMMA;
+        private readonly double[] V_BETA;
+        private readonly double[] V_GAMMA;
         public double[] Beta { get; }
+        public double Epsilon { get; }
+        public double[] Gamma { get; }
+        public int InputSize { get; }
+        public double Momentum { get; }
+        public int OutputSize => InputSize;
         public double[] RunningMean { get; }
         public double[] RunningVar { get; }
-
-        private readonly double[] GAMMA_GRAD;
-        private readonly double[] BETA_GRAD;
-        private readonly double[] M_GAMMA;
-        private readonly double[] V_GAMMA;
-        private readonly double[] M_BETA;
-        private readonly double[] V_BETA;
-        private readonly object LOCK = new();
+        public LayerType Type => LayerType.BatchNorm;
 
         public BatchNormLayer(int size, double momentum = 0.9, double epsilon = 1e-5)
         {
@@ -52,72 +53,6 @@
                 Gamma[i] = 1.0;
                 RunningVar[i] = 1.0;
             }
-        }
-
-        public double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null)
-        {
-            double[] outputs = new double[InputSize];
-            for (int i = 0; i < InputSize; i++)
-            {
-                double xHat = (inputs[i] - RunningMean[i]) / Math.Sqrt(RunningVar[i] + Epsilon);
-                outputs[i] = (Gamma[i] * xHat) + Beta[i];
-            }
-
-            return outputs;
-        }
-
-        public void ForwardWithCache(
-            double[] inputs,
-            double[] preActivations,
-            double[] outputs,
-            bool isTraining = true,
-            Random? random = null)
-        {
-            if (isTraining)
-            {
-                lock (LOCK)
-                {
-                    for (int i = 0; i < InputSize; i++)
-                    {
-                        double diff = inputs[i] - RunningMean[i];
-                        RunningMean[i] = (Momentum * RunningMean[i]) + ((1.0 - Momentum) * inputs[i]);
-                        RunningVar[i] = (Momentum * RunningVar[i]) + ((1.0 - Momentum) * (diff * diff));
-                    }
-                }
-            }
-
-            for (int i = 0; i < InputSize; i++)
-            {
-                double invStd = 1.0 / Math.Sqrt(RunningVar[i] + Epsilon);
-                double xHat = (inputs[i] - RunningMean[i]) * invStd;
-                preActivations[i] = xHat;
-                outputs[i] = (Gamma[i] * xHat) + Beta[i];
-            }
-        }
-
-        public double[] BackwardAndAccumulate(
-            double[] lastInputs,
-            double[] lastPreActivations,
-            double[] outputGradients,
-            object? syncLock = null)
-        {
-            double[] inputGradients = new double[InputSize];
-            object targetLock = syncLock ?? LOCK;
-
-            lock (targetLock)
-            {
-                for (int i = 0; i < InputSize; i++)
-                {
-                    double dy = outputGradients[i];
-                    GAMMA_GRAD[i] += dy * lastPreActivations[i];
-                    BETA_GRAD[i] += dy;
-
-                    double invStd = 1.0 / Math.Sqrt(RunningVar[i] + Epsilon);
-                    inputGradients[i] = dy * Gamma[i] * invStd;
-                }
-            }
-
-            return inputGradients;
         }
 
         public void ApplyGradients(
@@ -163,6 +98,72 @@
                     GAMMA_GRAD[i] = 0.0;
                     BETA_GRAD[i] = 0.0;
                 }
+            }
+        }
+
+        public double[] BackwardAndAccumulate(
+            double[] lastInputs,
+            double[] lastPreActivations,
+            double[] outputGradients,
+            object? syncLock = null)
+        {
+            double[] inputGradients = new double[InputSize];
+            object targetLock = syncLock ?? LOCK;
+
+            lock (targetLock)
+            {
+                for (int i = 0; i < InputSize; i++)
+                {
+                    double dy = outputGradients[i];
+                    GAMMA_GRAD[i] += dy * lastPreActivations[i];
+                    BETA_GRAD[i] += dy;
+
+                    double invStd = 1.0 / Math.Sqrt(RunningVar[i] + Epsilon);
+                    inputGradients[i] = dy * Gamma[i] * invStd;
+                }
+            }
+
+            return inputGradients;
+        }
+
+        public double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null)
+        {
+            double[] outputs = new double[InputSize];
+            for (int i = 0; i < InputSize; i++)
+            {
+                double xHat = (inputs[i] - RunningMean[i]) / Math.Sqrt(RunningVar[i] + Epsilon);
+                outputs[i] = (Gamma[i] * xHat) + Beta[i];
+            }
+
+            return outputs;
+        }
+
+        public void ForwardWithCache(
+            double[] inputs,
+            double[] preActivations,
+            double[] outputs,
+            bool isTraining = true,
+            Random? random = null)
+        {
+            if (isTraining)
+            {
+                lock (LOCK)
+                {
+                    for (int i = 0; i < InputSize; i++)
+                    {
+                        double diff = inputs[i] - RunningMean[i];
+                        RunningMean[i] = (Momentum * RunningMean[i]) + ((1.0 - Momentum) * inputs[i]);
+                        RunningVar[i] = (Momentum * RunningVar[i]) + ((1.0 - Momentum) * (diff * diff));
+                    }
+                }
+            }
+
+            for (int i = 0; i < InputSize; i++)
+            {
+                double invStd = 1.0 / Math.Sqrt(RunningVar[i] + Epsilon);
+                double xHat = (inputs[i] - RunningMean[i]) * invStd;
+                preActivations[i] = xHat;
+                outputs[i] = (Gamma[i] * xHat) + Beta[i];
             }
         }
 

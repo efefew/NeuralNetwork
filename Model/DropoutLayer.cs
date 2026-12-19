@@ -1,4 +1,7 @@
-﻿namespace NeuralNetwork.Model
+﻿using System;
+using System.IO;
+
+namespace NeuralNetwork.Model
 {
     /// <summary>
     /// Слой Inverted Dropout для регуляризации и борьбы с переобучением.
@@ -6,10 +9,10 @@
     /// </summary>
     public sealed class DropoutLayer : ILayer
     {
-        public LayerType Type => LayerType.Dropout;
+        public double DropRate { get; }
         public int InputSize { get; }
         public int OutputSize => InputSize;
-        public double DropRate { get; }
+        public LayerType Type => LayerType.Dropout;
 
         public DropoutLayer(int size, double dropRate)
         {
@@ -25,6 +28,33 @@
 
             InputSize = size;
             DropRate = dropRate;
+        }
+
+        public void ApplyGradients(
+            double learningRate,
+            int batchSize,
+            OptimizerType optimizer = OptimizerType.Sgd,
+            long timeStep = 1,
+            double beta1 = 0.9,
+            double beta2 = 0.999,
+            double epsilon = 1e-8,
+            double weightDecay = 0.0)
+        {
+        }
+
+        public double[] BackwardAndAccumulate(
+            double[] lastInputs,
+            double[] lastPreActivations,
+            double[] outputGradients,
+            object? syncLock = null)
+        {
+            double[] inputGradients = new double[InputSize];
+            for (int i = 0; i < InputSize; i++)
+            {
+                inputGradients[i] = outputGradients[i] * lastPreActivations[i];
+            }
+
+            return inputGradients;
         }
 
         public double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null)
@@ -69,33 +99,6 @@
                 preActivations[i] = mask;
                 outputs[i] = inputs[i] * mask;
             }
-        }
-
-        public double[] BackwardAndAccumulate(
-            double[] lastInputs,
-            double[] lastPreActivations,
-            double[] outputGradients,
-            object? syncLock = null)
-        {
-            double[] inputGradients = new double[InputSize];
-            for (int i = 0; i < InputSize; i++)
-            {
-                inputGradients[i] = outputGradients[i] * lastPreActivations[i];
-            }
-
-            return inputGradients;
-        }
-
-        public void ApplyGradients(
-            double learningRate,
-            int batchSize,
-            OptimizerType optimizer = OptimizerType.Sgd,
-            long timeStep = 1,
-            double beta1 = 0.9,
-            double beta2 = 0.999,
-            double epsilon = 1e-8,
-            double weightDecay = 0.0)
-        {
         }
 
         public void ResetOptimizerState()

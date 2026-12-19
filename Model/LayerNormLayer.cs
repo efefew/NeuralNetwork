@@ -1,25 +1,26 @@
-﻿namespace NeuralNetwork.Model
+﻿using System;
+using System.IO;
+
+namespace NeuralNetwork.Model
 {
     /// <summary>
     /// Слой нормализации по признакам одного примера (Layer Normalization) — не зависит от размера батча.
     /// </summary>
     public sealed class LayerNormLayer : ILayer
     {
-        public LayerType Type => LayerType.LayerNorm;
+        private readonly double[] BETA_GRAD;
+        private readonly double[] GAMMA_GRAD;
+        private readonly object LOCK = new();
+        private readonly double[] M_BETA;
+        private readonly double[] M_GAMMA;
+        private readonly double[] V_BETA;
+        private readonly double[] V_GAMMA;
+        public double[] Beta { get; }
+        public double Epsilon { get; }
+        public double[] Gamma { get; }
         public int InputSize { get; }
         public int OutputSize => InputSize;
-        public double Epsilon { get; }
-
-        public double[] Gamma { get; }
-        public double[] Beta { get; }
-
-        private readonly double[] GAMMA_GRAD;
-        private readonly double[] BETA_GRAD;
-        private readonly double[] M_GAMMA;
-        private readonly double[] V_GAMMA;
-        private readonly double[] M_BETA;
-        private readonly double[] V_BETA;
-        private readonly object LOCK = new();
+        public LayerType Type => LayerType.LayerNorm;
 
         public LayerNormLayer(int size, double epsilon = 1e-5)
         {
@@ -46,44 +47,49 @@
             }
         }
 
-        public double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null)
+        public void ApplyGradients(
+            double learningRate,
+            int batchSize,
+            OptimizerType optimizer = OptimizerType.Sgd,
+            long timeStep = 1,
+            double beta1 = 0.9,
+            double beta2 = 0.999,
+            double epsilon = 1e-8,
+            double weightDecay = 0.0)
         {
-            double[] preAct = new double[InputSize];
-            double[] outputs = new double[InputSize];
-            ForwardWithCache(inputs, preAct, outputs, isTraining: false);
-            return outputs;
-        }
+            double invBatch = 1.0 / batchSize;
 
-        public void ForwardWithCache(
-            double[] inputs,
-            double[] preActivations,
-            double[] outputs,
-            bool isTraining = true,
-            Random? random = null)
-        {
-            double mean = 0.0;
-            for (int i = 0; i < InputSize; i++)
+            if (optimizer is OptimizerType.Adam or OptimizerType.AdamW)
             {
-                mean += inputs[i];
+                double bc1 = 1.0 - Math.Pow(beta1, timeStep);
+                double bc2 = 1.0 - Math.Pow(beta2, timeStep);
+                double step = learningRate * Math.Sqrt(bc2) / bc1;
+
+                for (int i = 0; i < InputSize; i++)
+                {
+                    double gg = GAMMA_GRAD[i] * invBatch;
+                    double gb = BETA_GRAD[i] * invBatch;
+                    GAMMA_GRAD[i] = 0.0;
+                    BETA_GRAD[i] = 0.0;
+
+                    M_GAMMA[i] = (beta1 * M_GAMMA[i]) + ((1.0 - beta1) * gg);
+                    V_GAMMA[i] = (beta2 * V_GAMMA[i]) + ((1.0 - beta2) * gg * gg);
+                    Gamma[i] -= step * M_GAMMA[i] / (Math.Sqrt(V_GAMMA[i]) + epsilon);
+
+                    M_BETA[i] = (beta1 * M_BETA[i]) + ((1.0 - beta1) * gb);
+                    V_BETA[i] = (beta2 * V_BETA[i]) + ((1.0 - beta2) * gb * gb);
+                    Beta[i] -= step * M_BETA[i] / (Math.Sqrt(V_BETA[i]) + epsilon);
+                }
             }
-
-            mean /= InputSize;
-
-            double variance = 0.0;
-            for (int i = 0; i < InputSize; i++)
+            else
             {
-                double d = inputs[i] - mean;
-                variance += d * d;
-            }
-
-            variance /= InputSize;
-
-            double invStd = 1.0 / Math.Sqrt(variance + Epsilon);
-            for (int i = 0; i < InputSize; i++)
-            {
-                double xHat = (inputs[i] - mean) * invStd;
-                preActivations[i] = xHat;
-                outputs[i] = (Gamma[i] * xHat) + Beta[i];
+                for (int i = 0; i < InputSize; i++)
+                {
+                    Gamma[i] -= learningRate * (GAMMA_GRAD[i] * invBatch);
+                    Beta[i] -= learningRate * (BETA_GRAD[i] * invBatch);
+                    GAMMA_GRAD[i] = 0.0;
+                    BETA_GRAD[i] = 0.0;
+                }
             }
         }
 
@@ -142,49 +148,44 @@
             return inputGradients;
         }
 
-        public void ApplyGradients(
-            double learningRate,
-            int batchSize,
-            OptimizerType optimizer = OptimizerType.Sgd,
-            long timeStep = 1,
-            double beta1 = 0.9,
-            double beta2 = 0.999,
-            double epsilon = 1e-8,
-            double weightDecay = 0.0)
+        public double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null)
         {
-            double invBatch = 1.0 / batchSize;
+            double[] preAct = new double[InputSize];
+            double[] outputs = new double[InputSize];
+            ForwardWithCache(inputs, preAct, outputs, isTraining: false);
+            return outputs;
+        }
 
-            if (optimizer is OptimizerType.Adam or OptimizerType.AdamW)
+        public void ForwardWithCache(
+            double[] inputs,
+            double[] preActivations,
+            double[] outputs,
+            bool isTraining = true,
+            Random? random = null)
+        {
+            double mean = 0.0;
+            for (int i = 0; i < InputSize; i++)
             {
-                double bc1 = 1.0 - Math.Pow(beta1, timeStep);
-                double bc2 = 1.0 - Math.Pow(beta2, timeStep);
-                double step = learningRate * Math.Sqrt(bc2) / bc1;
-
-                for (int i = 0; i < InputSize; i++)
-                {
-                    double gg = GAMMA_GRAD[i] * invBatch;
-                    double gb = BETA_GRAD[i] * invBatch;
-                    GAMMA_GRAD[i] = 0.0;
-                    BETA_GRAD[i] = 0.0;
-
-                    M_GAMMA[i] = (beta1 * M_GAMMA[i]) + ((1.0 - beta1) * gg);
-                    V_GAMMA[i] = (beta2 * V_GAMMA[i]) + ((1.0 - beta2) * gg * gg);
-                    Gamma[i] -= step * M_GAMMA[i] / (Math.Sqrt(V_GAMMA[i]) + epsilon);
-
-                    M_BETA[i] = (beta1 * M_BETA[i]) + ((1.0 - beta1) * gb);
-                    V_BETA[i] = (beta2 * V_BETA[i]) + ((1.0 - beta2) * gb * gb);
-                    Beta[i] -= step * M_BETA[i] / (Math.Sqrt(V_BETA[i]) + epsilon);
-                }
+                mean += inputs[i];
             }
-            else
+
+            mean /= InputSize;
+
+            double variance = 0.0;
+            for (int i = 0; i < InputSize; i++)
             {
-                for (int i = 0; i < InputSize; i++)
-                {
-                    Gamma[i] -= learningRate * (GAMMA_GRAD[i] * invBatch);
-                    Beta[i] -= learningRate * (BETA_GRAD[i] * invBatch);
-                    GAMMA_GRAD[i] = 0.0;
-                    BETA_GRAD[i] = 0.0;
-                }
+                double d = inputs[i] - mean;
+                variance += d * d;
+            }
+
+            variance /= InputSize;
+
+            double invStd = 1.0 / Math.Sqrt(variance + Epsilon);
+            for (int i = 0; i < InputSize; i++)
+            {
+                double xHat = (inputs[i] - mean) * invStd;
+                preActivations[i] = xHat;
+                outputs[i] = (Gamma[i] * xHat) + Beta[i];
             }
         }
 

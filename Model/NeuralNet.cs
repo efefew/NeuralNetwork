@@ -1,19 +1,19 @@
-﻿namespace NeuralNetwork.Model
+﻿using System;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace NeuralNetwork.Model
 {
     public sealed class NeuralNet : IDisposable
     {
-        private readonly ILayer[] LAYERS;
         private readonly int BASE_SEED;
         private readonly double GPU_WORKLOAD_RATIO;
-        private long _optimizerStep;
+        private readonly ILayer[] LAYERS;
         private GpuNeuralEngine _gpuEngine;
         private bool _gpuUnavailable;
         private bool _gpuWeightsDirty;
-
-        public int InputSize { get; }
-        public int OutputSize => LAYERS[^1].OutputSize;
-        public int LayerCount => LAYERS.Length;
-        public ExecutionDevice Device { get; private set; }
+        private long _optimizerStep;
 
         public string ActiveBackendInfo
         {
@@ -37,6 +37,11 @@
                     : "CPU Fallback (GPU недоступен)";
             }
         }
+
+        public ExecutionDevice Device { get; private set; }
+        public int InputSize { get; }
+        public int LayerCount => LAYERS.Length;
+        public int OutputSize => LAYERS[^1].OutputSize;
 
         internal NeuralNet(
             int inputSize,
@@ -62,75 +67,179 @@
             GPU_WORKLOAD_RATIO = gpuWorkloadRatio;
         }
 
-        public void SetExecutionDevice(ExecutionDevice device)
+        public static NeuralNet Load(string filePath, ExecutionDevice? overrideDevice = null)
         {
-            EnsureHostWeightsUpToDate();
-            Device = device;
-            if (device is ExecutionDevice.Gpu or ExecutionDevice.CpuAndGpu)
+            if (string.IsNullOrWhiteSpace(filePath))
             {
-                EnsureGpuInitialized();
+                throw new ArgumentException("File path cannot be empty.", nameof(filePath));
             }
+
+            if (!File.Exists(filePath))
+            {
+                throw new FileNotFoundException($"Model file not found: {filePath}", filePath);
+            }
+
+            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using BinaryReader reader = new(fs);
+            string magic = reader.ReadString();
+            if (magic != "NNET")
+            {
+                throw new InvalidDataException("Invalid neural network file format.");
+            }
+
+            int version = reader.ReadInt32();
+            if (version is < 1 or > 3)
+            {
+                throw new InvalidDataException($"Unsupported model file version: {version}.");
+            }
+
+            int inputSize = reader.ReadInt32();
+            ExecutionDevice device;
+            double gpuRatio = 0.7;
+
+            if (version >= 3)
+            {
+                device = (ExecutionDevice)reader.ReadInt32();
+                gpuRatio = reader.ReadDouble();
+            }
+            else
+            {
+                bool useParallel = reader.ReadBoolean();
+                device = useParallel ? ExecutionDevice.Cpu : ExecutionDevice.None;
+            }
+
+            if (overrideDevice.HasValue)
+            {
+                device = overrideDevice.Value;
+            }
+
+            int baseSeed = version >= 2 ? reader.ReadInt32() : 42;
+            int layerCount = reader.ReadInt32();
+
+            ILayer[] layers = new ILayer[layerCount];
+            for (int i = 0; i < layerCount; i++)
+            {
+                layers[i] = version >= 2
+                    ? LayerSerializer.ReadFrom(reader)
+                    : DenseLayer.ReadPayload(reader);
+            }
+
+            return new NeuralNet(inputSize, layers, device, baseSeed, gpuRatio);
         }
 
-        private void EnsureHostWeightsUpToDate()
+        public void Dispose()
         {
-            if (_gpuWeightsDirty && _gpuEngine != null)
-            {
-                _gpuEngine.SyncWeightsToHost(GetDenseLayers());
-                _gpuWeightsDirty = false;
-            }
+            _gpuEngine?.Dispose();
         }
 
-        private bool CanUseGpuForDense()
+        public void Fit(
+            double[][] inputs,
+            double[][] targets,
+            int epochs,
+            double learningRate = 0.002,
+            int batchSize = 32,
+            Action<int, double>? onEpochEnd = null,
+            Action<int, int, int, int, double>? onBatchEnd = null,
+            bool shuffleEachEpoch = true,
+            int seed = 42,
+            double? minLearningRate = null,
+            OptimizerType optimizer = OptimizerType.Adam,
+            double beta1 = 0.9,
+            double beta2 = 0.999,
+            double epsilon = 1e-8,
+            double weightDecay = 0.0)
         {
-            if (Device is not ExecutionDevice.Gpu and not ExecutionDevice.CpuAndGpu)
+            if (inputs == null)
             {
-                return false;
+                throw new ArgumentNullException(nameof(inputs));
             }
 
-            EnsureGpuInitialized();
-            if (_gpuEngine == null)
+            if (targets == null)
             {
-                return false;
+                throw new ArgumentNullException(nameof(targets));
             }
 
-            for (int i = 0; i < LAYERS.Length; i++)
+            if (inputs.Length == 0 || inputs.Length != targets.Length)
             {
-                if (LAYERS[i] is not DenseLayer)
+                throw new ArgumentException("Inputs and targets must be non-empty and match in length.");
+            }
+
+            if (epochs <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(epochs));
+            }
+
+            if (learningRate <= 0.0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(learningRate));
+            }
+
+            if (batchSize <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(batchSize));
+            }
+
+            if (minLearningRate.HasValue && (minLearningRate.Value < 0.0 || minLearningRate.Value > learningRate))
+            {
+                throw new ArgumentOutOfRangeException(nameof(minLearningRate), "minLearningRate must be between 0 and learningRate.");
+            }
+
+            int sampleCount = inputs.Length;
+            int totalBatches = (sampleCount + batchSize - 1) / batchSize;
+
+            int[] indices = new int[sampleCount];
+            for (int i = 0; i < sampleCount; i++)
+            {
+                indices[i] = i;
+            }
+
+            Random rng = new(seed);
+
+            double[][] fullBatchX = new double[batchSize][];
+            double[][] fullBatchY = new double[batchSize][];
+
+            for (int epoch = 1; epoch <= epochs; epoch++)
+            {
+                double currentLr = ComputeEpochLearningRate(learningRate, minLearningRate, epoch, epochs);
+
+                if (shuffleEachEpoch && sampleCount > 1)
                 {
-                    return false;
+                    for (int i = sampleCount - 1; i > 0; i--)
+                    {
+                        int j = rng.Next(i + 1);
+                        (indices[i], indices[j]) = (indices[j], indices[i]);
+                    }
                 }
-            }
 
-            return true;
-        }
+                double epochLoss = 0.0;
+                int batchIndex = 0;
 
-        private void EnsureGpuInitialized()
-        {
-            if (_gpuEngine != null || _gpuUnavailable)
-            {
-                return;
-            }
+                for (int start = 0; start < sampleCount; start += batchSize)
+                {
+                    batchIndex++;
+                    int count = Math.Min(batchSize, sampleCount - start);
 
-            try
-            {
-                _gpuEngine = new GpuNeuralEngine();
-            }
-            catch
-            {
-                _gpuUnavailable = true;
-            }
-        }
+                    double[][] batchX = count == batchSize ? fullBatchX : new double[count][];
+                    double[][] batchY = count == batchSize ? fullBatchY : new double[count][];
 
-        private DenseLayer[] GetDenseLayers()
-        {
-            DenseLayer[] dense = new DenseLayer[LAYERS.Length];
-            for (int i = 0; i < LAYERS.Length; i++)
-            {
-                dense[i] = (DenseLayer)LAYERS[i];
-            }
+                    for (int b = 0; b < count; b++)
+                    {
+                        int idx = indices[start + b];
+                        batchX[b] = inputs[idx];
+                        batchY[b] = targets[idx];
+                    }
 
-            return dense;
+                    double batchLoss = TrainStep(batchX, batchY, currentLr, optimizer, beta1, beta2, epsilon, weightDecay);
+                    epochLoss += batchLoss * count;
+
+                    onBatchEnd?.Invoke(epoch, epochs, batchIndex, totalBatches, batchLoss);
+                }
+
+                epochLoss /= sampleCount;
+
+                EnsureHostWeightsUpToDate();
+                onEpochEnd?.Invoke(epoch, epochLoss);
+            }
         }
 
         public double[] Predict(double[] input)
@@ -236,67 +345,55 @@
             return PredictBatchOnCpu(inputs, useParallelCpu, onProgress);
         }
 
-        private double[][] PredictBatchOnGpuChunked(double[][] inputs, Action<int, int> onProgress)
+        public void ResetOptimizer()
         {
-            int total = inputs.Length;
-            double[][] results = new double[total][];
-            DenseLayer[] denseLayers = GetDenseLayers();
-
-            const int GPU_CHUNK_SIZE = 32768;
-            for (int start = 0; start < total; start += GPU_CHUNK_SIZE)
+            _optimizerStep = 0;
+            _gpuEngine?.ResetOptimizerState();
+            for (int i = 0; i < LAYERS.Length; i++)
             {
-                int count = Math.Min(GPU_CHUNK_SIZE, total - start);
-                double[][] chunk = new double[count][];
-                Array.Copy(inputs, start, chunk, 0, count);
-
-                double[][] chunkOut = _gpuEngine.ForwardDenseChain(chunk, denseLayers);
-                Array.Copy(chunkOut, 0, results, start, count);
-
-                onProgress?.Invoke(start + count, total);
+                LAYERS[i].ResetOptimizerState();
             }
-
-            return results;
         }
 
-        private double[][] PredictBatchOnCpu(
-            double[][] inputs,
-            bool parallel,
-            Action<int, int>? onProgress,
-            bool notifyEveryItem = false)
+        public void Save(string filePath)
         {
-            int total = inputs.Length;
-            double[][] outputs = new double[total][];
-
-            if (parallel && total > 1)
+            if (string.IsNullOrWhiteSpace(filePath))
             {
-                int localCompleted = 0;
-                _ = Parallel.For(0, total, i =>
-                {
-                    outputs[i] = Predict(inputs[i]);
-
-                    if (onProgress != null)
-                    {
-                        int current = Interlocked.Increment(ref localCompleted);
-                        if (notifyEveryItem || (current & 0x3FF) == 0 || current == total)
-                        {
-                            onProgress(current, total);
-                        }
-                    }
-                });
-            }
-            else
-            {
-                for (int i = 0; i < total; i++)
-                {
-                    outputs[i] = Predict(inputs[i]);
-                    if (onProgress != null && (notifyEveryItem || ((i + 1) & 0x3FF) == 0 || i + 1 == total))
-                    {
-                        onProgress(i + 1, total);
-                    }
-                }
+                throw new ArgumentException("File path cannot be empty.", nameof(filePath));
             }
 
-            return outputs;
+            EnsureHostWeightsUpToDate();
+
+            string directory = Path.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                _ = Directory.CreateDirectory(directory);
+            }
+
+            using FileStream fs = new(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
+            using BinaryWriter writer = new(fs);
+            writer.Write("NNET");
+            writer.Write(3);
+            writer.Write(InputSize);
+            writer.Write((int)Device);
+            writer.Write(GPU_WORKLOAD_RATIO);
+            writer.Write(BASE_SEED);
+            writer.Write(LAYERS.Length);
+
+            for (int i = 0; i < LAYERS.Length; i++)
+            {
+                LAYERS[i].WriteTo(writer);
+            }
+        }
+
+        public void SetExecutionDevice(ExecutionDevice device)
+        {
+            EnsureHostWeightsUpToDate();
+            Device = device;
+            if (device is ExecutionDevice.Gpu or ExecutionDevice.CpuAndGpu)
+            {
+                EnsureGpuInitialized();
+            }
         }
 
         public double TrainStep(
@@ -476,6 +573,42 @@
             return totalLoss / (batchSize * outSize);
         }
 
+        private static double ComputeEpochLearningRate(double initialLr, double? minLr, int epoch, int totalEpochs)
+        {
+            if (!minLr.HasValue || totalEpochs <= 1)
+            {
+                return initialLr;
+            }
+
+            double progress = (double)(epoch - 1) / (totalEpochs - 1);
+            double cosineFactor = 0.5 * (1.0 + Math.Cos(Math.PI * progress));
+            return minLr.Value + ((initialLr - minLr.Value) * cosineFactor);
+        }
+
+        private bool CanUseGpuForDense()
+        {
+            if (Device is not ExecutionDevice.Gpu and not ExecutionDevice.CpuAndGpu)
+            {
+                return false;
+            }
+
+            EnsureGpuInitialized();
+            if (_gpuEngine == null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < LAYERS.Length; i++)
+            {
+                if (LAYERS[i] is not DenseLayer)
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         private double ComputeSampleGradients(double[] input, double[] target, int outSize, object syncLock, Random sampleRng)
         {
             if (input.Length != InputSize)
@@ -524,232 +657,104 @@
             return sampleLoss;
         }
 
-        public void Fit(
+        private void EnsureGpuInitialized()
+        {
+            if (_gpuEngine != null || _gpuUnavailable)
+            {
+                return;
+            }
+
+            try
+            {
+                _gpuEngine = new GpuNeuralEngine();
+            }
+            catch
+            {
+                _gpuUnavailable = true;
+            }
+        }
+
+        private void EnsureHostWeightsUpToDate()
+        {
+            if (_gpuWeightsDirty && _gpuEngine != null)
+            {
+                _gpuEngine.SyncWeightsToHost(GetDenseLayers());
+                _gpuWeightsDirty = false;
+            }
+        }
+
+        private DenseLayer[] GetDenseLayers()
+        {
+            DenseLayer[] dense = new DenseLayer[LAYERS.Length];
+            for (int i = 0; i < LAYERS.Length; i++)
+            {
+                dense[i] = (DenseLayer)LAYERS[i];
+            }
+
+            return dense;
+        }
+
+        private double[][] PredictBatchOnCpu(
             double[][] inputs,
-            double[][] targets,
-            int epochs,
-            double learningRate = 0.002,
-            int batchSize = 32,
-            Action<int, double>? onEpochEnd = null,
-            Action<int, int, int, int, double>? onBatchEnd = null,
-            bool shuffleEachEpoch = true,
-            int seed = 42,
-            double? minLearningRate = null,
-            OptimizerType optimizer = OptimizerType.Adam,
-            double beta1 = 0.9,
-            double beta2 = 0.999,
-            double epsilon = 1e-8,
-            double weightDecay = 0.0)
+            bool parallel,
+            Action<int, int>? onProgress,
+            bool notifyEveryItem = false)
         {
-            if (inputs == null)
+            int total = inputs.Length;
+            double[][] outputs = new double[total][];
+
+            if (parallel && total > 1)
             {
-                throw new ArgumentNullException(nameof(inputs));
-            }
-
-            if (targets == null)
-            {
-                throw new ArgumentNullException(nameof(targets));
-            }
-
-            if (inputs.Length == 0 || inputs.Length != targets.Length)
-            {
-                throw new ArgumentException("Inputs and targets must be non-empty and match in length.");
-            }
-
-            if (epochs <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(epochs));
-            }
-
-            if (learningRate <= 0.0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(learningRate));
-            }
-
-            if (batchSize <= 0)
-            {
-                throw new ArgumentOutOfRangeException(nameof(batchSize));
-            }
-
-            if (minLearningRate.HasValue && (minLearningRate.Value < 0.0 || minLearningRate.Value > learningRate))
-            {
-                throw new ArgumentOutOfRangeException(nameof(minLearningRate), "minLearningRate must be between 0 and learningRate.");
-            }
-
-            int sampleCount = inputs.Length;
-            int totalBatches = (sampleCount + batchSize - 1) / batchSize;
-
-            int[] indices = new int[sampleCount];
-            for (int i = 0; i < sampleCount; i++)
-            {
-                indices[i] = i;
-            }
-
-            Random rng = new(seed);
-
-            double[][] fullBatchX = new double[batchSize][];
-            double[][] fullBatchY = new double[batchSize][];
-
-            for (int epoch = 1; epoch <= epochs; epoch++)
-            {
-                double currentLr = ComputeEpochLearningRate(learningRate, minLearningRate, epoch, epochs);
-
-                if (shuffleEachEpoch && sampleCount > 1)
+                int localCompleted = 0;
+                _ = Parallel.For(0, total, i =>
                 {
-                    for (int i = sampleCount - 1; i > 0; i--)
+                    outputs[i] = Predict(inputs[i]);
+
+                    if (onProgress != null)
                     {
-                        int j = rng.Next(i + 1);
-                        (indices[i], indices[j]) = (indices[j], indices[i]);
+                        int current = Interlocked.Increment(ref localCompleted);
+                        if (notifyEveryItem || (current & 0x3FF) == 0 || current == total)
+                        {
+                            onProgress(current, total);
+                        }
                     }
-                }
-
-                double epochLoss = 0.0;
-                int batchIndex = 0;
-
-                for (int start = 0; start < sampleCount; start += batchSize)
-                {
-                    batchIndex++;
-                    int count = Math.Min(batchSize, sampleCount - start);
-
-                    double[][] batchX = count == batchSize ? fullBatchX : new double[count][];
-                    double[][] batchY = count == batchSize ? fullBatchY : new double[count][];
-
-                    for (int b = 0; b < count; b++)
-                    {
-                        int idx = indices[start + b];
-                        batchX[b] = inputs[idx];
-                        batchY[b] = targets[idx];
-                    }
-
-                    double batchLoss = TrainStep(batchX, batchY, currentLr, optimizer, beta1, beta2, epsilon, weightDecay);
-                    epochLoss += batchLoss * count;
-
-                    onBatchEnd?.Invoke(epoch, epochs, batchIndex, totalBatches, batchLoss);
-                }
-
-                epochLoss /= sampleCount;
-
-                EnsureHostWeightsUpToDate();
-                onEpochEnd?.Invoke(epoch, epochLoss);
-            }
-        }
-
-        public void ResetOptimizer()
-        {
-            _optimizerStep = 0;
-            _gpuEngine?.ResetOptimizerState();
-            for (int i = 0; i < LAYERS.Length; i++)
-            {
-                LAYERS[i].ResetOptimizerState();
-            }
-        }
-
-        private static double ComputeEpochLearningRate(double initialLr, double? minLr, int epoch, int totalEpochs)
-        {
-            if (!minLr.HasValue || totalEpochs <= 1)
-            {
-                return initialLr;
-            }
-
-            double progress = (double)(epoch - 1) / (totalEpochs - 1);
-            double cosineFactor = 0.5 * (1.0 + Math.Cos(Math.PI * progress));
-            return minLr.Value + ((initialLr - minLr.Value) * cosineFactor);
-        }
-
-        public void Save(string filePath)
-        {
-            if (string.IsNullOrWhiteSpace(filePath))
-            {
-                throw new ArgumentException("File path cannot be empty.", nameof(filePath));
-            }
-
-            EnsureHostWeightsUpToDate();
-
-            string directory = Path.GetDirectoryName(filePath);
-            if (!string.IsNullOrEmpty(directory))
-            {
-                _ = Directory.CreateDirectory(directory);
-            }
-
-            using FileStream fs = new(filePath, FileMode.Create, FileAccess.Write, FileShare.None);
-            using BinaryWriter writer = new(fs);
-            writer.Write("NNET");
-            writer.Write(3);
-            writer.Write(InputSize);
-            writer.Write((int)Device);
-            writer.Write(GPU_WORKLOAD_RATIO);
-            writer.Write(BASE_SEED);
-            writer.Write(LAYERS.Length);
-
-            for (int i = 0; i < LAYERS.Length; i++)
-            {
-                LAYERS[i].WriteTo(writer);
-            }
-        }
-
-        public static NeuralNet Load(string filePath, ExecutionDevice? overrideDevice = null)
-        {
-            if (string.IsNullOrWhiteSpace(filePath))
-            {
-                throw new ArgumentException("File path cannot be empty.", nameof(filePath));
-            }
-
-            if (!File.Exists(filePath))
-            {
-                throw new FileNotFoundException($"Model file not found: {filePath}", filePath);
-            }
-
-            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using BinaryReader reader = new(fs);
-            string magic = reader.ReadString();
-            if (magic != "NNET")
-            {
-                throw new InvalidDataException("Invalid neural network file format.");
-            }
-
-            int version = reader.ReadInt32();
-            if (version is < 1 or > 3)
-            {
-                throw new InvalidDataException($"Unsupported model file version: {version}.");
-            }
-
-            int inputSize = reader.ReadInt32();
-            ExecutionDevice device;
-            double gpuRatio = 0.7;
-
-            if (version >= 3)
-            {
-                device = (ExecutionDevice)reader.ReadInt32();
-                gpuRatio = reader.ReadDouble();
+                });
             }
             else
             {
-                bool useParallel = reader.ReadBoolean();
-                device = useParallel ? ExecutionDevice.Cpu : ExecutionDevice.None;
+                for (int i = 0; i < total; i++)
+                {
+                    outputs[i] = Predict(inputs[i]);
+                    if (onProgress != null && (notifyEveryItem || ((i + 1) & 0x3FF) == 0 || i + 1 == total))
+                    {
+                        onProgress(i + 1, total);
+                    }
+                }
             }
 
-            if (overrideDevice.HasValue)
-            {
-                device = overrideDevice.Value;
-            }
-
-            int baseSeed = version >= 2 ? reader.ReadInt32() : 42;
-            int layerCount = reader.ReadInt32();
-
-            ILayer[] layers = new ILayer[layerCount];
-            for (int i = 0; i < layerCount; i++)
-            {
-                layers[i] = version >= 2
-                    ? LayerSerializer.ReadFrom(reader)
-                    : DenseLayer.ReadPayload(reader);
-            }
-
-            return new NeuralNet(inputSize, layers, device, baseSeed, gpuRatio);
+            return outputs;
         }
 
-        public void Dispose()
+        private double[][] PredictBatchOnGpuChunked(double[][] inputs, Action<int, int> onProgress)
         {
-            _gpuEngine?.Dispose();
+            int total = inputs.Length;
+            double[][] results = new double[total][];
+            DenseLayer[] denseLayers = GetDenseLayers();
+
+            const int GPU_CHUNK_SIZE = 32768;
+            for (int start = 0; start < total; start += GPU_CHUNK_SIZE)
+            {
+                int count = Math.Min(GPU_CHUNK_SIZE, total - start);
+                double[][] chunk = new double[count][];
+                Array.Copy(inputs, start, chunk, 0, count);
+
+                double[][] chunkOut = _gpuEngine.ForwardDenseChain(chunk, denseLayers);
+                Array.Copy(chunkOut, 0, results, start, count);
+
+                onProgress?.Invoke(start + count, total);
+            }
+
+            return results;
         }
     }
 }

@@ -1,4 +1,5 @@
-﻿using System.Diagnostics;
+﻿using System;
+using System.Diagnostics;
 using System.Globalization;
 
 namespace NeuralNetwork.Excel
@@ -8,14 +9,14 @@ namespace NeuralNetwork.Excel
     /// </summary>
     public sealed class ConsoleProgressBar : IDisposable
     {
-        private readonly string TITLE;
         private readonly int BAR_WIDTH;
+        private readonly bool CAN_POSITION_CURSOR;
         private readonly Stopwatch STOPWATCH;
-        private long _lastRenderTickMs;
-        private int _lastLength;
+        private readonly string TITLE;
         private bool _completed;
         private bool _hasRenderedOnce;
-        private readonly bool CAN_POSITION_CURSOR;
+        private int _lastLength;
+        private long _lastRenderTickMs;
 
         public ConsoleProgressBar(string title = "Выполнение", int barWidth = 22)
         {
@@ -39,6 +40,35 @@ namespace NeuralNetwork.Excel
 
             Report(0, 1, extraInfo: "инициализация...", showEta: false, forceRender: true);
             _hasRenderedOnce = false;
+        }
+
+        public void Complete()
+        {
+            if (_completed)
+            {
+                return;
+            }
+
+            _completed = true;
+            STOPWATCH.Stop();
+
+            if (CAN_POSITION_CURSOR)
+            {
+                try
+                {
+                    Console.CursorVisible = true;
+                }
+                catch
+                {
+                }
+            }
+
+            Console.WriteLine();
+        }
+
+        public void Dispose()
+        {
+            Complete();
         }
 
         public void Report(long current, long total, string? extraInfo = null, bool showEta = false, bool forceRender = false)
@@ -111,6 +141,15 @@ namespace NeuralNetwork.Excel
             }
         }
 
+        public void ReportEpoch(int currentEpoch, int totalEpochs, double loss, double? bestLoss = null)
+        {
+            string lossInfo = bestLoss.HasValue && !double.IsInfinity(bestLoss.Value)
+                ? string.Format(CultureInfo.InvariantCulture, "Loss: {0:F6} (Best: {1:F6})", loss, bestLoss.Value)
+                : string.Format(CultureInfo.InvariantCulture, "Loss: {0:F6}", loss);
+
+            Report(currentEpoch, totalEpochs, extraInfo: lossInfo, showEta: true, forceRender: true);
+        }
+
         /// <summary>
         /// Плавное обновление прогресса по шагам (батчам) внутри текущей эпохи.
         /// </summary>
@@ -126,13 +165,15 @@ namespace NeuralNetwork.Excel
             Report(completedSteps, totalSteps, extraInfo: epochAndLoss, showEta: true, forceRender: false);
         }
 
-        public void ReportEpoch(int currentEpoch, int totalEpochs, double loss, double? bestLoss = null)
+        private static string FormatDuration(double seconds)
         {
-            string lossInfo = bestLoss.HasValue && !double.IsInfinity(bestLoss.Value)
-                ? string.Format(CultureInfo.InvariantCulture, "Loss: {0:F6} (Best: {1:F6})", loss, bestLoss.Value)
-                : string.Format(CultureInfo.InvariantCulture, "Loss: {0:F6}", loss);
+            if (seconds < 60.0)
+            {
+                return $"{seconds:F0} с";
+            }
 
-            Report(currentEpoch, totalEpochs, extraInfo: lossInfo, showEta: true, forceRender: true);
+            TimeSpan ts = TimeSpan.FromSeconds(seconds);
+            return ts.TotalHours >= 1.0 ? $"{(int)ts.TotalHours} ч {ts.Minutes:D2} м {ts.Seconds:D2} с" : $"{ts.Minutes} м {ts.Seconds:D2} с";
         }
 
         private static int GetSafeConsoleWidth()
@@ -146,46 +187,6 @@ namespace NeuralNetwork.Excel
             {
                 return 79;
             }
-        }
-
-        private static string FormatDuration(double seconds)
-        {
-            if (seconds < 60.0)
-            {
-                return $"{seconds:F0} с";
-            }
-
-            TimeSpan ts = TimeSpan.FromSeconds(seconds);
-            return ts.TotalHours >= 1.0 ? $"{(int)ts.TotalHours} ч {ts.Minutes:D2} м {ts.Seconds:D2} с" : $"{ts.Minutes} м {ts.Seconds:D2} с";
-        }
-
-        public void Complete()
-        {
-            if (_completed)
-            {
-                return;
-            }
-
-            _completed = true;
-            STOPWATCH.Stop();
-
-            if (CAN_POSITION_CURSOR)
-            {
-                try
-                {
-                    Console.CursorVisible = true;
-                }
-                catch
-                {
-                }
-            }
-
-            Console.WriteLine();
-        }
-
-        public void Dispose()
-        {
-            Complete();
         }
     }
 }

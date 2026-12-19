@@ -1,4 +1,6 @@
-﻿using System.Text;
+﻿using System;
+using System.IO;
+using System.Text;
 
 namespace NeuralNetwork.Model
 {
@@ -13,15 +15,13 @@ namespace NeuralNetwork.Model
     {
         private const string FILE_MAGIC = "NNSCALE1";
 
-        public ScalingMode Mode { get; }
         public int FeatureCount { get; }
-
-        public double[] MinValues { get; }
+        public bool IsFitted { get; private set; }
         public double[] MaxValues { get; }
         public double[] MeanValues { get; }
+        public double[] MinValues { get; }
+        public ScalingMode Mode { get; }
         public double[] StdValues { get; }
-
-        public bool IsFitted { get; private set; }
 
         public DataScaler(int featureCount, ScalingMode mode = ScalingMode.MinMaxMinusOneToOne)
         {
@@ -37,6 +37,37 @@ namespace NeuralNetwork.Model
             MaxValues = new double[featureCount];
             MeanValues = new double[featureCount];
             StdValues = new double[featureCount];
+        }
+
+        public static DataScaler Load(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath))
+            {
+                throw new ArgumentException("File path cannot be empty.", nameof(filePath));
+            }
+
+            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using BinaryReader reader = new(fs, Encoding.UTF8);
+            string magic = reader.ReadString();
+            if (magic != FILE_MAGIC)
+            {
+                throw new InvalidDataException("Invalid DataScaler file format.");
+            }
+
+            int featureCount = reader.ReadInt32();
+            ScalingMode mode = (ScalingMode)reader.ReadInt32();
+
+            DataScaler scaler = new(featureCount, mode);
+            for (int f = 0; f < featureCount; f++)
+            {
+                scaler.MinValues[f] = reader.ReadDouble();
+                scaler.MaxValues[f] = reader.ReadDouble();
+                scaler.MeanValues[f] = reader.ReadDouble();
+                scaler.StdValues[f] = reader.ReadDouble();
+            }
+
+            scaler.IsFitted = true;
+            return scaler;
         }
 
         public void Fit(double[][] data)
@@ -102,62 +133,6 @@ namespace NeuralNetwork.Model
             }
 
             IsFitted = true;
-        }
-
-        public double[] Transform(double[] sample)
-        {
-            EnsureFitted();
-            if (sample == null || sample.Length != FeatureCount)
-            {
-                throw new ArgumentException($"Sample must have length {FeatureCount}.", nameof(sample));
-            }
-
-            double[] result = new double[FeatureCount];
-
-            for (int f = 0; f < FeatureCount; f++)
-            {
-                double val = sample[f];
-                switch (Mode)
-                {
-                    case ScalingMode.MinMaxZeroToOne:
-                    {
-                        double range = MaxValues[f] - MinValues[f];
-                        result[f] = Math.Abs(range) < 1e-12 ? 0.0 : (val - MinValues[f]) / range;
-                        break;
-                    }
-                    case ScalingMode.MinMaxMinusOneToOne:
-                    {
-                        double range = MaxValues[f] - MinValues[f];
-                        result[f] = Math.Abs(range) < 1e-12 ? 0.0 : (2.0 * (val - MinValues[f]) / range) - 1.0;
-                        break;
-                    }
-                    case ScalingMode.StandardZScore:
-                    {
-                        result[f] = StdValues[f] < 1e-12 ? 0.0 : (val - MeanValues[f]) / StdValues[f];
-                        break;
-                    }
-                    default:
-                        throw new ArgumentOutOfRangeException();
-                }
-            }
-
-            return result;
-        }
-
-        public double[][] Transform(double[][] data)
-        {
-            if (data == null)
-            {
-                throw new ArgumentNullException(nameof(data));
-            }
-
-            double[][] result = new double[data.Length][];
-            for (int i = 0; i < data.Length; i++)
-            {
-                result[i] = Transform(data[i]);
-            }
-
-            return result;
         }
 
         public double[][] FitTransform(double[][] data)
@@ -245,35 +220,60 @@ namespace NeuralNetwork.Model
             }
         }
 
-        public static DataScaler Load(string filePath)
+        public double[] Transform(double[] sample)
         {
-            if (string.IsNullOrWhiteSpace(filePath))
+            EnsureFitted();
+            if (sample == null || sample.Length != FeatureCount)
             {
-                throw new ArgumentException("File path cannot be empty.", nameof(filePath));
+                throw new ArgumentException($"Sample must have length {FeatureCount}.", nameof(sample));
             }
 
-            using FileStream fs = new(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            using BinaryReader reader = new(fs, Encoding.UTF8);
-            string magic = reader.ReadString();
-            if (magic != FILE_MAGIC)
+            double[] result = new double[FeatureCount];
+
+            for (int f = 0; f < FeatureCount; f++)
             {
-                throw new InvalidDataException("Invalid DataScaler file format.");
+                double val = sample[f];
+                switch (Mode)
+                {
+                    case ScalingMode.MinMaxZeroToOne:
+                    {
+                        double range = MaxValues[f] - MinValues[f];
+                        result[f] = Math.Abs(range) < 1e-12 ? 0.0 : (val - MinValues[f]) / range;
+                        break;
+                    }
+                    case ScalingMode.MinMaxMinusOneToOne:
+                    {
+                        double range = MaxValues[f] - MinValues[f];
+                        result[f] = Math.Abs(range) < 1e-12 ? 0.0 : (2.0 * (val - MinValues[f]) / range) - 1.0;
+                        break;
+                    }
+                    case ScalingMode.StandardZScore:
+                    {
+                        result[f] = StdValues[f] < 1e-12 ? 0.0 : (val - MeanValues[f]) / StdValues[f];
+                        break;
+                    }
+                    default:
+                        throw new ArgumentOutOfRangeException();
+                }
             }
 
-            int featureCount = reader.ReadInt32();
-            ScalingMode mode = (ScalingMode)reader.ReadInt32();
+            return result;
+        }
 
-            DataScaler scaler = new(featureCount, mode);
-            for (int f = 0; f < featureCount; f++)
+        public double[][] Transform(double[][] data)
+        {
+            if (data == null)
             {
-                scaler.MinValues[f] = reader.ReadDouble();
-                scaler.MaxValues[f] = reader.ReadDouble();
-                scaler.MeanValues[f] = reader.ReadDouble();
-                scaler.StdValues[f] = reader.ReadDouble();
+                throw new ArgumentNullException(nameof(data));
             }
 
-            scaler.IsFitted = true;
-            return scaler;
+            double[][] result = new double[data.Length][];
+            for (int i = 0; i < data.Length; i++)
+            {
+                result[i] = Transform(data[i]);
+            }
+
+            return result;
         }
 
         private void EnsureFitted()

@@ -1,4 +1,7 @@
-﻿namespace NeuralNetwork.Model
+﻿using System;
+using System.IO;
+
+namespace NeuralNetwork.Model
 {
     /// <summary>
     /// Остаточный блок (ResNet-блок с Skip Connection): Output = Activation2(Dense2(Dense1(Input)) + Input).
@@ -6,14 +9,13 @@
     /// </summary>
     public sealed class ResidualLayer : ILayer
     {
-        public LayerType Type => LayerType.Residual;
-        public int InputSize { get; }
-        public int OutputSize => InputSize;
-        public ActivationType HiddenActivation { get; }
-        public ActivationType OutputActivation { get; }
-
         private readonly DenseLayer DENSE1;
         private readonly DenseLayer DENSE2_LINEAR;
+        public ActivationType HiddenActivation { get; }
+        public int InputSize { get; }
+        public ActivationType OutputActivation { get; }
+        public int OutputSize => InputSize;
+        public LayerType Type => LayerType.Residual;
 
         public ResidualLayer(
             int size,
@@ -46,6 +48,48 @@
             OutputActivation = outputActivation;
             DENSE1 = dense1;
             DENSE2_LINEAR = dense2Linear;
+        }
+
+        public void ApplyGradients(
+            double learningRate,
+            int batchSize,
+            OptimizerType optimizer = OptimizerType.Sgd,
+            long timeStep = 1,
+            double beta1 = 0.9,
+            double beta2 = 0.999,
+            double epsilon = 1e-8,
+            double weightDecay = 0.0)
+        {
+            DENSE1.ApplyGradients(learningRate, batchSize, optimizer, timeStep, beta1, beta2, epsilon, weightDecay);
+            DENSE2_LINEAR.ApplyGradients(learningRate, batchSize, optimizer, timeStep, beta1, beta2, epsilon, weightDecay);
+        }
+
+        public double[] BackwardAndAccumulate(
+            double[] lastInputs,
+            double[] lastPreActivations,
+            double[] outputGradients,
+            object? syncLock = null)
+        {
+            double[] z1 = new double[InputSize];
+            double[] a1 = new double[InputSize];
+            DENSE1.ForwardWithCache(lastInputs, z1, a1);
+
+            double[] gradAfterSkip = new double[InputSize];
+            for (int i = 0; i < InputSize; i++)
+            {
+                gradAfterSkip[i] = outputGradients[i] * Activations.Derivative(lastPreActivations[i], OutputActivation);
+            }
+
+            double[] gradA1 = DENSE2_LINEAR.BackwardAndAccumulate(a1, gradAfterSkip, gradAfterSkip, syncLock);
+            double[] gradBranchInput = DENSE1.BackwardAndAccumulate(lastInputs, z1, gradA1, syncLock);
+
+            double[] totalInputGrad = new double[InputSize];
+            for (int i = 0; i < InputSize; i++)
+            {
+                totalInputGrad[i] = gradBranchInput[i] + gradAfterSkip[i];
+            }
+
+            return totalInputGrad;
         }
 
         public double[] Forward(double[] inputs, bool useParallel = true, bool isTraining = false, Random? random = null)
@@ -82,48 +126,6 @@
                 preActivations[i] = sum;
                 outputs[i] = Activations.Activate(sum, OutputActivation);
             }
-        }
-
-        public double[] BackwardAndAccumulate(
-            double[] lastInputs,
-            double[] lastPreActivations,
-            double[] outputGradients,
-            object? syncLock = null)
-        {
-            double[] z1 = new double[InputSize];
-            double[] a1 = new double[InputSize];
-            DENSE1.ForwardWithCache(lastInputs, z1, a1);
-
-            double[] gradAfterSkip = new double[InputSize];
-            for (int i = 0; i < InputSize; i++)
-            {
-                gradAfterSkip[i] = outputGradients[i] * Activations.Derivative(lastPreActivations[i], OutputActivation);
-            }
-
-            double[] gradA1 = DENSE2_LINEAR.BackwardAndAccumulate(a1, gradAfterSkip, gradAfterSkip, syncLock);
-            double[] gradBranchInput = DENSE1.BackwardAndAccumulate(lastInputs, z1, gradA1, syncLock);
-
-            double[] totalInputGrad = new double[InputSize];
-            for (int i = 0; i < InputSize; i++)
-            {
-                totalInputGrad[i] = gradBranchInput[i] + gradAfterSkip[i];
-            }
-
-            return totalInputGrad;
-        }
-
-        public void ApplyGradients(
-            double learningRate,
-            int batchSize,
-            OptimizerType optimizer = OptimizerType.Sgd,
-            long timeStep = 1,
-            double beta1 = 0.9,
-            double beta2 = 0.999,
-            double epsilon = 1e-8,
-            double weightDecay = 0.0)
-        {
-            DENSE1.ApplyGradients(learningRate, batchSize, optimizer, timeStep, beta1, beta2, epsilon, weightDecay);
-            DENSE2_LINEAR.ApplyGradients(learningRate, batchSize, optimizer, timeStep, beta1, beta2, epsilon, weightDecay);
         }
 
         public void ResetOptimizerState()
