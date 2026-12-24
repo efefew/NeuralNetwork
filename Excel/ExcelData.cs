@@ -1,24 +1,130 @@
-﻿using System;
+﻿using ClosedXML.Excel;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
 
-using ClosedXML.Excel;
-
-namespace NeuralNetwork.Excel
+namespace Excel
 {
-    public static class ExcelDataLoader
+    public sealed class Dataset
+    {
+        public double[][] Inputs { get; }
+        public double[][] Targets { get; }
+        public int SampleCount => Inputs.Length;
+        public int InputCount { get; }
+        public int OutputCount { get; }
+        public Dataset(double[][] inputs, double[][] targets, int inputCount, int outputCount)
+        {
+            Inputs = inputs ?? throw new ArgumentNullException(nameof(inputs));
+            Targets = targets ?? throw new ArgumentNullException(nameof(targets));
+            InputCount = inputCount;
+            OutputCount = outputCount;
+        }
+        /// <summary>
+        /// Детерминированно перемешивает выборку алгоритмом Фишера — Йетса (сохраняя соответствие Inputs[i] и Targets[i])
+        /// и делит её на обучающую и тестовую части.
+        /// </summary>
+        public (Dataset Train, Dataset Test) ShuffleAndSplit(double testRatio = 0.2, int seed = 42)
+        {
+            if (testRatio is <= 0.0 or >= 1.0)
+                throw new ArgumentOutOfRangeException(nameof(testRatio), "Доля тестовой выборки должна быть строго между 0 и 1.");
+
+            int total = SampleCount;
+            if (total < 2)
+                throw new InvalidOperationException("Для разделения на train и test необходимо минимум 2 примера.");
+
+            int testCount = Math.Max(1, Math.Min(total - 1, (int)Math.Round(total * testRatio)));
+            int trainCount = total - testCount;
+
+            int[] indices = new int[total];
+            for (int i = 0; i < total; i++)
+                indices[i] = i;
+
+            Random rng = new(seed);
+            for (int i = total - 1; i > 0; i--)
+            {
+                int j = rng.Next(i + 1);
+                (indices[i], indices[j]) = (indices[j], indices[i]);
+            }
+
+            double[][] trainInputs = new double[trainCount][];
+            double[][] trainTargets = new double[trainCount][];
+            for (int i = 0; i < trainCount; i++)
+            {
+                int srcIdx = indices[i];
+                trainInputs[i] = Inputs[srcIdx];
+                trainTargets[i] = Targets[srcIdx];
+            }
+
+            double[][] testInputs = new double[testCount][];
+            double[][] testTargets = new double[testCount][];
+            for (int i = 0; i < testCount; i++)
+            {
+                int srcIdx = indices[trainCount + i];
+                testInputs[i] = Inputs[srcIdx];
+                testTargets[i] = Targets[srcIdx];
+            }
+
+            return (
+                new Dataset(trainInputs, trainTargets, InputCount, OutputCount),
+                new Dataset(testInputs, testTargets, InputCount, OutputCount)
+            );
+        }
+    }
+
+    public static class ExcelData
     {
         private static readonly DateTime EXCEL_EPOCH1900 = new(1899, 12, 30);
         private static readonly CultureInfo RU_CULTURE = CultureInfo.GetCultureInfo("ru-RU");
+        public static void SaveDatasetToCsv(
+    Dataset dataset,
+    string filePath,
+    string[] headers,
+    Action<int, int>? onProgress = null)
+        {
+            int total = dataset.Inputs.Length;
+            using StreamWriter writer = new(filePath + ".csv", false, Encoding.UTF8, bufferSize: 65536);
 
+            // 1. Записываем шапку
+            writer.WriteLine(string.Join(';', headers));
+
+            // 2. Построчно записываем входы и выходы с точкой как разделителем дробной части
+            Span<char> numBuffer = stackalloc char[32];
+            StringBuilder lineBuilder = new(256);
+
+            for (int i = 0; i < total; i++)
+            {
+                lineBuilder.Clear();
+                double[] inp = dataset.Inputs[i];
+                double[] outp = dataset.Targets[i];
+
+                for (int j = 0; j < inp.Length; j++)
+                {
+                    if (j > 0) lineBuilder.Append(';');
+                    inp[j].TryFormat(numBuffer, out int written, "G15", CultureInfo.InvariantCulture);
+                    lineBuilder.Append(numBuffer[..written]);
+                }
+
+                for (int j = 0; j < outp.Length; j++)
+                {
+                    lineBuilder.Append(';');
+                    outp[j].TryFormat(numBuffer, out int written, "G15", CultureInfo.InvariantCulture);
+                    lineBuilder.Append(numBuffer[..written]);
+                }
+
+                writer.WriteLine(lineBuilder);
+
+                if (onProgress != null && (((i + 1) & 0x3FF) == 0 || i + 1 == total))
+                    onProgress(i + 1, total);
+            }
+        }
         /// <summary>
         /// Загружает обучающую выборку из файла Excel (.xlsx) с отображением прогресса.
         /// Автоматически восстанавливает дробные числа, которые Excel ошибочно преобразовал в даты.
         /// </summary>
-        public static DatasetLoadResult LoadDataset(
+        public static Dataset LoadDataset(
             string filePath,
             int inputColumnsCount,
             int outputColumnsCount,
@@ -108,21 +214,40 @@ namespace NeuralNetwork.Excel
                     throw new InvalidDataException($"Несовпадение длины выходного вектора в строке {firstTargetExcelRow + r}: ожидалось {actualOutputCount}, получено {targetsList[r].Length}.");
             }
 
-            return new DatasetLoadResult(
+            return new Dataset(
                 inputsList.ToArray(),
                 targetsList.ToArray(),
                 inputColumnsCount,
                 actualOutputCount);
         }
 
+        private sealed class CsvLineBatch
+        {
+            public readonly string[] LINES;
+            public readonly int[] PHYSICAL_LINE_NUMBERS;
+            public readonly int COUNT;
+            public readonly long BYTES_AFTER_BATCH;
+            public double[][] Inputs;
+            public double[][] Targets;
+
+            public CsvLineBatch(string[] lines, int[] physicalLineNumbers, int count, long bytesAfterBatch)
+            {
+                LINES = lines;
+                PHYSICAL_LINE_NUMBERS = physicalLineNumbers;
+                COUNT = count;
+                BYTES_AFTER_BATCH = bytesAfterBatch;
+            }
+        }
+
         /// <summary>
         /// Многопоточная высокоскоростная загрузка выборки напрямую из CSV-файла MATLAB.
         /// Читает строки крупными батчами и параллельно парсит их по всем ядрам CPU без лишних аллокаций.
         /// </summary>
-        public static DatasetLoadResult LoadFromCsv(
+        public static Dataset LoadFromCsv(
             string filePath,
             int inputColumnsCount,
             int outputColumnsCount,
+            int shiftOutput = 0,
             int startRow = 0,
             int? endRow = null,
             bool hasHeader = true,
@@ -135,6 +260,8 @@ namespace NeuralNetwork.Excel
                 throw new ArgumentOutOfRangeException(nameof(inputColumnsCount), "Количество входных столбцов должно быть больше 0.");
             if (outputColumnsCount <= 0)
                 throw new ArgumentOutOfRangeException(nameof(outputColumnsCount), "Количество выходных столбцов должно быть больше 0.");
+            if (shiftOutput < 0)
+                throw new ArgumentOutOfRangeException(nameof(shiftOutput), "Сдвиг выходных столбцов не может быть отрицательным.");
             if (startRow < 0)
                 throw new ArgumentOutOfRangeException(nameof(startRow), "Начальная строка должна быть >= 0.");
             if (endRow.HasValue && endRow.Value < startRow)
@@ -142,7 +269,8 @@ namespace NeuralNetwork.Excel
             if (!File.Exists(filePath))
                 throw new FileNotFoundException($"CSV-файл не найден: {filePath}", filePath);
 
-            int totalExpectedColumns = inputColumnsCount + outputColumnsCount;
+            int outputStartColumn = inputColumnsCount + shiftOutput;
+            int totalExpectedColumns = outputStartColumn + outputColumnsCount;
             long totalBytes = new FileInfo(filePath).Length;
 
             int estimatedRows = endRow.HasValue
@@ -222,7 +350,7 @@ namespace NeuralNetwork.Excel
                     if (batchCount == BATCH_SIZE)
                     {
                         CsvLineBatch batch = new(batchLines, batchLineNums, batchCount, fs.Position);
-                        inFlight.Enqueue(Task.Run(() => ParseBatchWorker(batch, delimiter, inputColumnsCount, outputColumnsCount, totalExpectedColumns)));
+                        inFlight.Enqueue(Task.Run(() => ParseBatchWorker(batch, delimiter, inputColumnsCount, outputStartColumn, outputColumnsCount, totalExpectedColumns)));
 
                         if (inFlight.Count >= maxInFlightBatches)
                         {
@@ -238,7 +366,7 @@ namespace NeuralNetwork.Excel
                 if (batchCount > 0)
                 {
                     CsvLineBatch lastBatch = new(batchLines, batchLineNums, batchCount, fs.Position);
-                    inFlight.Enqueue(Task.Run(() => ParseBatchWorker(lastBatch, delimiter, inputColumnsCount, outputColumnsCount, totalExpectedColumns)));
+                    inFlight.Enqueue(Task.Run(() => ParseBatchWorker(lastBatch, delimiter, inputColumnsCount, outputStartColumn, outputColumnsCount, totalExpectedColumns)));
                 }
 
                 while (inFlight.Count > 0)
@@ -252,27 +380,18 @@ namespace NeuralNetwork.Excel
             if (inputsList.Count == 0)
                 throw new InvalidDataException("CSV-файл не содержит строк с данными в указанном диапазоне.");
 
-            return new DatasetLoadResult(
+            return new Dataset(
                 inputsList.ToArray(),
                 targetsList.ToArray(),
                 inputColumnsCount,
                 targetsList[0].Length);
         }
 
-        private static bool IsRowEmpty(IXLWorksheet worksheet, int row, int startColumn, int columnCount)
-        {
-            for (int offset = 0; offset < columnCount; offset++)
-            {
-                if (!worksheet.Cell(row, startColumn + offset).IsEmpty())
-                    return false;
-            }
-            return true;
-        }
-
         private static CsvLineBatch ParseBatchWorker(
             CsvLineBatch batch,
             char delimiter,
             int inputColumnsCount,
+            int outputStartColumn,
             int outputColumnsCount,
             int totalExpectedColumns)
         {
@@ -290,6 +409,7 @@ namespace NeuralNetwork.Excel
                     batch.LINES[i].AsSpan(),
                     delimiter,
                     inputColumnsCount,
+                    outputStartColumn,
                     totalExpectedColumns,
                     batch.PHYSICAL_LINE_NUMBERS[i],
                     inputRow,
@@ -311,6 +431,7 @@ namespace NeuralNetwork.Excel
             ReadOnlySpan<char> line,
             char delimiter,
             int inputColumnsCount,
+            int outputStartColumn,
             int totalExpectedColumns,
             int physicalLineNumber,
             double[] inputRow,
@@ -347,16 +468,16 @@ namespace NeuralNetwork.Excel
                 int fieldEnd = pos;
                 pos++;
 
-                ReadOnlySpan<char> fieldSpan = line.Slice(fieldStart, fieldEnd - fieldStart);
-
                 if (colIndex < inputColumnsCount)
                 {
+                    ReadOnlySpan<char> fieldSpan = line.Slice(fieldStart, fieldEnd - fieldStart);
                     if (!TryParseFlexibleDoubleSpan(fieldSpan, out double val))
                         throw new FormatException($"Строка {physicalLineNumber}, столбец {colIndex + 1}: не удалось распознать число '{fieldSpan.ToString()}'.");
                     inputRow[colIndex] = val;
                 }
-                else
+                else if (colIndex >= outputStartColumn)
                 {
+                    ReadOnlySpan<char> fieldSpan = line.Slice(fieldStart, fieldEnd - fieldStart);
                     ParseVectorOrScalarSpan(fieldSpan, physicalLineNumber, colIndex + 1, outputBuffer);
                 }
 
@@ -392,14 +513,14 @@ namespace NeuralNetwork.Excel
 
             while (i < n)
             {
-                while (i < n && (cleaned[i] == ' ' || cleaned[i] == '\t'))
+                while (i < n && (cleaned[i] == ' ' || cleaned[i] == '	'))
                     i++;
 
                 if (i >= n)
                     break;
 
                 int tokenStart = i;
-                while (i < n && cleaned[i] != ' ' && cleaned[i] != '\t')
+                while (i < n && cleaned[i] != ' ' && cleaned[i] != '	')
                     i++;
 
                 ReadOnlySpan<char> token = cleaned.Slice(tokenStart, i - tokenStart);
@@ -412,6 +533,44 @@ namespace NeuralNetwork.Excel
 
             if (parsedCount == 0)
                 throw new FormatException($"Строка {lineNumber}, столбец {columnNumber}: не удалось преобразовать '{rawField.ToString()}' в число.");
+        }
+
+        private static ReadOnlySpan<char> TrimQuotesAndWhitespace(ReadOnlySpan<char> span)
+        {
+            span = span.Trim();
+            while (span.Length > 0 && span[0] == '"')
+                span = span.Slice(1);
+            while (span.Length > 0 && span[span.Length - 1] == '"')
+                span = span.Slice(0, span.Length - 1);
+            return span.Trim();
+        }
+
+        private static bool TryParseFlexibleDoubleSpan(ReadOnlySpan<char> span, out double result)
+        {
+            ReadOnlySpan<char> cleaned = TrimQuotesAndWhitespace(span);
+            if (cleaned.IsEmpty)
+            {
+                result = 0.0;
+                return false;
+            }
+
+            if (double.TryParse(cleaned, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out result))
+                return true;
+
+            if (double.TryParse(cleaned, NumberStyles.Float | NumberStyles.AllowThousands, RU_CULTURE, out result))
+                return true;
+
+            return false;
+        }
+
+        private static bool IsRowEmpty(IXLWorksheet worksheet, int row, int startColumn, int columnCount)
+        {
+            for (int offset = 0; offset < columnCount; offset++)
+            {
+                if (!worksheet.Cell(row, startColumn + offset).IsEmpty())
+                    return false;
+            }
+            return true;
         }
 
         private static double ReadCellAsDouble(IXLCell cell, int row, int col)
@@ -474,120 +633,6 @@ namespace NeuralNetwork.Excel
                 return valDm;
 
             return (dt - EXCEL_EPOCH1900).TotalDays;
-        }
-
-        private static ReadOnlySpan<char> TrimQuotesAndWhitespace(ReadOnlySpan<char> span)
-        {
-            span = span.Trim();
-            while (span.Length > 0 && span[0] == '"')
-                span = span.Slice(1);
-            while (span.Length > 0 && span[span.Length - 1] == '"')
-                span = span.Slice(0, span.Length - 1);
-            return span.Trim();
-        }
-
-        private static bool TryParseFlexibleDoubleSpan(ReadOnlySpan<char> span, out double result)
-        {
-            ReadOnlySpan<char> cleaned = TrimQuotesAndWhitespace(span);
-            if (cleaned.IsEmpty)
-            {
-                result = 0.0;
-                return false;
-            }
-
-            if (double.TryParse(cleaned, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out result))
-                return true;
-
-            if (double.TryParse(cleaned, NumberStyles.Float | NumberStyles.AllowThousands, RU_CULTURE, out result))
-                return true;
-
-            return false;
-        }
-
-        private sealed class CsvLineBatch
-        {
-            public readonly long BYTES_AFTER_BATCH;
-            public readonly int COUNT;
-            public readonly string[] LINES;
-            public readonly int[] PHYSICAL_LINE_NUMBERS;
-            public double[][] Inputs;
-            public double[][] Targets;
-
-            public CsvLineBatch(string[] lines, int[] physicalLineNumbers, int count, long bytesAfterBatch)
-            {
-                LINES = lines;
-                PHYSICAL_LINE_NUMBERS = physicalLineNumbers;
-                COUNT = count;
-                BYTES_AFTER_BATCH = bytesAfterBatch;
-            }
-        }
-    }
-
-    public sealed class DatasetLoadResult
-    {
-        public int InputCount { get; }
-        public double[][] Inputs { get; }
-        public int OutputCount { get; }
-        public int SampleCount => Inputs.Length;
-        public double[][] Targets { get; }
-
-        public DatasetLoadResult(double[][] inputs, double[][] targets, int inputCount, int outputCount)
-        {
-            Inputs = inputs ?? throw new ArgumentNullException(nameof(inputs));
-            Targets = targets ?? throw new ArgumentNullException(nameof(targets));
-            InputCount = inputCount;
-            OutputCount = outputCount;
-        }
-
-        /// <summary>
-        /// Детерминированно перемешивает выборку алгоритмом Фишера — Йетса (сохраняя соответствие Inputs[i] и Targets[i])
-        /// и делит её на обучающую и тестовую части.
-        /// </summary>
-        public (DatasetLoadResult Train, DatasetLoadResult Test) ShuffleAndSplit(double testRatio = 0.2, int seed = 42)
-        {
-            if (testRatio is <= 0.0 or >= 1.0)
-                throw new ArgumentOutOfRangeException(nameof(testRatio), "Доля тестовой выборки должна быть строго между 0 и 1.");
-
-            int total = SampleCount;
-            if (total < 2)
-                throw new InvalidOperationException("Для разделения на train и test необходимо минимум 2 примера.");
-
-            int testCount = Math.Max(1, Math.Min(total - 1, (int)Math.Round(total * testRatio)));
-            int trainCount = total - testCount;
-
-            int[] indices = new int[total];
-            for (int i = 0; i < total; i++)
-                indices[i] = i;
-
-            Random rng = new(seed);
-            for (int i = total - 1; i > 0; i--)
-            {
-                int j = rng.Next(i + 1);
-                (indices[i], indices[j]) = (indices[j], indices[i]);
-            }
-
-            double[][] trainInputs = new double[trainCount][];
-            double[][] trainTargets = new double[trainCount][];
-            for (int i = 0; i < trainCount; i++)
-            {
-                int srcIdx = indices[i];
-                trainInputs[i] = Inputs[srcIdx];
-                trainTargets[i] = Targets[srcIdx];
-            }
-
-            double[][] testInputs = new double[testCount][];
-            double[][] testTargets = new double[testCount][];
-            for (int i = 0; i < testCount; i++)
-            {
-                int srcIdx = indices[trainCount + i];
-                testInputs[i] = Inputs[srcIdx];
-                testTargets[i] = Targets[srcIdx];
-            }
-
-            return (
-                new DatasetLoadResult(trainInputs, trainTargets, InputCount, OutputCount),
-                new DatasetLoadResult(testInputs, testTargets, InputCount, OutputCount)
-            );
         }
     }
 }
