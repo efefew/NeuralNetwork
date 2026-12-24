@@ -1,9 +1,8 @@
-﻿using NeuralNetwork.Excel;
+﻿using Excel;
+using NeuralNetwork.Excel;
 using NeuralNetwork.Model;
 using System;
-using System.Collections.Generic;
 using System.Globalization;
-using System.Text;
 
 namespace NeuralNetwork.Main
 {
@@ -172,6 +171,6 @@ namespace NeuralNetwork.Main
             Message.Normal($"Загружено примеров: всего={allData.SampleCount}, train={trainData.SampleCount}, test={testData.SampleCount}");
             return (trainData, trainData);
         }
-        
+
     }
 }
