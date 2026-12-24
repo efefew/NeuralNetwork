@@ -18,9 +18,10 @@ namespace NeuralNetwork.Model
         public double BestLoss { get; private set; } = double.PositiveInfinity;
         public int SaveCount { get; private set; }
 
-        public ModelCheckpoint(NeuralNet model, string modelName)
+        public ModelCheckpoint(NeuralNet model)
         {
             MODEL = model ?? throw new ArgumentNullException(nameof(model));
+            string modelName = MODEL.Name;
             if (string.IsNullOrWhiteSpace(modelName))
             {
                 throw new ArgumentException("Имя модели не может быть пустым.", nameof(modelName));

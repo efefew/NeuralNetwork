@@ -42,10 +42,12 @@ namespace NeuralNetwork.Model
         public int InputSize { get; }
         public int LayerCount => LAYERS.Length;
         public int OutputSize => LAYERS[^1].OutputSize;
+        public string Name { get; }
 
         internal NeuralNet(
             int inputSize,
             ILayer[] layers,
+            string name,
             ExecutionDevice device = ExecutionDevice.Cpu,
             int seed = 42,
             double gpuWorkloadRatio = 0.7)
@@ -60,6 +62,7 @@ namespace NeuralNetwork.Model
                 throw new ArgumentException("Network must contain at least one layer.", nameof(layers));
             }
 
+            Name = name;
             InputSize = inputSize;
             LAYERS = layers;
             Device = device;

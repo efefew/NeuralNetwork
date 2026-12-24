@@ -1,34 +1,35 @@
-﻿internal static class Message
+﻿using System;
+
+internal static class Message
 {
-    public static void Normal()
+    public enum TypeMessage
     {
-        Console.WriteLine();
+        Normal,
+        Warning,
+        Log,
+        Done,
+        Error
     }
+    public static Action<string, TypeMessage> OnMessage;
     public static void Normal(string message)
     {
-        Console.WriteLine(message);
+        OnMessage?.Invoke(message, TypeMessage.Normal);
     }
     public static void Log(string message)
     {
-        Console.WriteLine(message);
+        OnMessage?.Invoke(message, TypeMessage.Log);
         Logger.Write(message);
     }
     public static void Warning(string message)
     {
-        Console.ForegroundColor = ConsoleColor.Yellow;
-        Console.WriteLine(message);
-        Console.ResetColor();
+        OnMessage?.Invoke(message, TypeMessage.Warning);
     }
     public static void Done(string message)
     {
-        Console.ForegroundColor = ConsoleColor.Green;
-        Console.WriteLine(message);
-        Console.ResetColor();
+        OnMessage?.Invoke(message, TypeMessage.Done);
     }
     public static void Error(string message)
     {
-        Console.ForegroundColor = ConsoleColor.Red;
-        Console.WriteLine(message);
-        Console.ResetColor();
+        OnMessage?.Invoke(message, TypeMessage.Error);
     }
 }

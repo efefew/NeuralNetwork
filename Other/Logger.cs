@@ -1,13 +1,9 @@
+using System;
+using System.IO;
+
 internal static class Logger
 {
-    private static string _logFilePath = "";
-    public static void Set(string name)
-    {
-        if (!Directory.Exists($@".\{name}")) Directory.CreateDirectory($@".\{name}");
-        string date = DateTime.Now.ToString("yyyy.MM.dd HH mm");
-        _logFilePath = $@".\{name}\{name}_{date}_log.txt";
-        Write("Запуск модели");
-    }
+    private const string PATH = "log.txt";
     /// <summary>
     ///     Создание лога
     /// </summary>
@@ -20,12 +16,9 @@ internal static class Logger
             string timestamp = DateTime.Now.ToString("H:mm:ss");
             string logLine = $"[{timestamp}] {message}";
 
-            using StreamWriter writer = new(_logFilePath, true);
+            using StreamWriter writer = new(PATH, true);
             writer.WriteLine(logLine);
         }
-        catch
-        {
-            // ignored
-        }
+        catch { }
     }
 }
